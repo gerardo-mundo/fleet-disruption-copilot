@@ -1,0 +1,4 @@
+[project]
+name = "fleet-disruption-copilot"
+version = "0.1.0"
+description = "Fleet disruption copilot"
