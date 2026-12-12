@@ -5,7 +5,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
     google_api_key: str
-    llm_model: str = "gemini-2.5-flash"
+    llm_model: str = "gemini-3.5-flash-lite"
     environment: str = "development"
     osrm_base_url: str = "http://router.project-osrm.org"
     open_meteo_base_url: str = "https://api.open-meteo.com/v1"
