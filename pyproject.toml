@@ -2,3 +2,9 @@
 name = "fleet-disruption-copilot"
 version = "0.1.0"
 description = "Fleet disruption copilot"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+markers = [
+    "integration: marks tests that call external services",
+]
