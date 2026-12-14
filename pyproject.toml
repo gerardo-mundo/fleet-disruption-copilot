@@ -5,6 +5,7 @@ description = "Fleet disruption copilot"
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
+addopts = "-m 'not integration'"
 markers = [
     "integration: marks tests that call external services",
 ]
