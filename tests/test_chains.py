@@ -31,6 +31,7 @@ def test_build_risk_assessment_chain_parses_structured_llm_output_without_networ
 
     monkeypatch.setattr("fleet_copilot.chains.ChatGoogleGenerativeAI", FakeChatGoogleGenerativeAI)
 
+    monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
     chain = build_risk_assessment_chain()
     result = chain.invoke({"telemetry_json": "{}", "weather_json": "{}"})
 
