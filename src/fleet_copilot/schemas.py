@@ -1,5 +1,5 @@
 """Domain models and structured LLM outputs."""
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
 from enum import Enum
 
 
@@ -50,3 +50,8 @@ class DisruptionAssessment(BaseModel):
     requires_human_approval: bool = Field(..., description="Must be True if risk_level is HIGH or CRITICAL, or if rerouting Hazmat/Pharma.")
     reasoning: str = Field(..., max_length=400, description="Explanation of the assessment and recommended action.")
     estimated_delay_minutes: int = Field(..., ge=0)
+
+    @field_validator("requires_human_approval")
+    @classmethod
+    def require_approval_for_high_risk(cls, value: bool, info: ValidationInfo) -> bool:
+        return value or info.data.get("risk_level") == RiskLevel.HIGH
