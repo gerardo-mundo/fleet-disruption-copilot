@@ -8,7 +8,7 @@ class RiskLevel(str, Enum):
 
     LOW = "LOW"
     MEDIUM = "MEDIUM"
-HIGH = "HIGH"
+    HIGH = "HIGH"
     CRITICAL = "CRITICAL"
 
 
