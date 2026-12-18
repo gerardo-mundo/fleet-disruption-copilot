@@ -62,7 +62,7 @@ def fetch_current_weather(latitude: float, longitude: float) -> dict:
     except httpx.HTTPStatusError as exc:
         raise ToolException(f"Open-Meteo HTTP {exc.response.status_code}: {exc.response.text[:120]}") from exc
     except httpx.RequestError as exc:
-        # Network/timeout errors will be intercepted by ToolRetryMiddleware
+        # Network/timeout errors are retried by the dispatch workflow.
         raise ConnectionError(f"Open-Meteo network failure: {exc}") from exc
 
     current = data.get("current")

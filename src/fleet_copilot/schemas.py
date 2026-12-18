@@ -50,7 +50,7 @@ class DisruptionAssessment(BaseModel):
     recommended_action: RecommendedAction
     requires_human_approval: bool = Field(..., description="Must be True if risk_level is HIGH or CRITICAL, or if rerouting Hazmat/Pharma.")
     reasoning: str = Field(..., max_length=400, description="Explanation of the assessment and recommended action.")
-    estimated_delay_minutes: int = Field(..., ge=0)
+    estimated_delay_minutes: int | None = Field(..., ge=0, description="Estimated delay, or null when unavailable.")
 
     @field_validator("requires_human_approval")
     @classmethod
