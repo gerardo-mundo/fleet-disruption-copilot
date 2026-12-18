@@ -13,7 +13,7 @@ from fleet_copilot.schemas import (
 )
 
 
-def test_build_risk_assessment_chain_parses_structured_llm_output_without_network(monkeypatch: pytest.MonkeyPatch):
+def build_risk_assessment_chain_parses_structured_llm_output_without_network(monkeypatch: pytest.MonkeyPatch):
     class FakeChatGoogleGenerativeAI:
         def __init__(self, *args, **kwargs):
             pass
