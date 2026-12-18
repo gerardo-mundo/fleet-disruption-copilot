@@ -25,5 +25,6 @@ jobs:
             echo "::error::Set the GOOGLE_API_KEY repository secret to run the integration tests."
             exit 1
           fi
+          echo "GOOGLE_API_KEY length: ${#GOOGLE_API_KEY}"
       - name: Run all tests
         run: python -m pytest -o addopts=
