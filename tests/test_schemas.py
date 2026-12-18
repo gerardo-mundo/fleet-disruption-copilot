@@ -14,6 +14,8 @@ from fleet_copilot.schemas import DisruptionAssessment
         ("MEDIUM", True, True),
         ("HIGH", False, True),
         ("HIGH", True, True),
+        ("CRITICAL", False, True),
+        ("CRITICAL", True, True),
     ],
 )
 def test_approval_for_risk_level(risk_level, approval, expected):

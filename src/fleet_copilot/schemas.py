@@ -55,4 +55,4 @@ class DisruptionAssessment(BaseModel):
     @field_validator("requires_human_approval")
     @classmethod
     def require_approval_for_high_risk(cls, value: bool, info: ValidationInfo) -> bool:
-        return value or info.data.get("risk_level") == RiskLevel.HIGH
+        return value or info.data.get("risk_level") in (RiskLevel.HIGH, RiskLevel.CRITICAL)
