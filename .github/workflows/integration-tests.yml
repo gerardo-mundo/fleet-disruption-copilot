@@ -1,0 +1,29 @@
+name: Integration Tests
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  integration-tests:
+    runs-on: ubuntu-latest
+    env:
+      GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Check integration test credentials
+        run: |
+          if [ -z "$GOOGLE_API_KEY" ]; then
+            echo "::error::Set the GOOGLE_API_KEY repository secret to run the integration tests."
+            exit 1
+          fi
+      - name: Run all tests
+        run: python -m pytest -o addopts=
