@@ -12,12 +12,15 @@ from fleet_copilot.tools import calculate_osrm_route, fetch_current_weather
 
 
 SYSTEM_PROMPT = """You are an Autonomous Fleet & Route Disruption Copilot.
-When given a vehicle telemetry event:
-Synthesize the supplied current weather and route results to produce a `DisruptionAssessment`.
-
-Operational Safety Rules:
-- Wind > 60 km/h or precipitation > 15 mm with 'Perishable Pharma' or 'Hazmat' cargo MUST be classified as HIGH or CRITICAL risk with `requires_human_approval=True`.
-- If a tool reports a network outage after retries, do NOT guess weather or ETA—escalate `requires_human_approval=True` and note the telemetry blind spot in `reasoning`.
+For every vehicle telemetry event, execute this workflow in order:
+1. Call `fetch_current_weather` for the vehicle's current coordinates.
+2. Call `calculate_osrm_route` between the current coordinates and destination.
+3. Call `lookup_fleet_sop` with a query describing the cargo type and observed weather conditions.
+4. Apply the retrieved SOP rules strictly:
+   - If the SOP requires human approval (e.g., HIGH/CRITICAL risk, Hazmat in storm, or Pharma reroute),
+     call `request_dispatch_approval` BEFORE generating your final `DisruptionAssessment`.
+   - If the tool returns a human rejection or approval note, reflect it in your final `reasoning`.
+   - If an external weather/routing tool fails after retries, do NOT guess—escalate to `request_dispatch_approval`.
 """
 
 
