@@ -3,13 +3,16 @@ import json
 import time
 
 from langchain.agents import create_agent
+from langchain.agents.middleware import ToolRetryMiddleware
 from langchain_core.tools import ToolException
 from langchain_google_genai import ChatGoogleGenerativeAI
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.types import Command
 
 from fleet_copilot.config import get_settings
 from fleet_copilot.schemas import DisruptionAssessment, RecommendedAction, RiskLevel, TelemetryEvent
-from fleet_copilot.tools import calculate_osrm_route, fetch_current_weather
-
+from fleet_copilot.tools import calculate_osrm_route, fetch_current_weather, request_dispatch_approval
+from fleet_copilot.retriever import lookup_fleet_sop
 
 SYSTEM_PROMPT = """You are an Autonomous Fleet & Route Disruption Copilot.
 For every vehicle telemetry event, execute this workflow in order:
@@ -23,6 +26,8 @@ For every vehicle telemetry event, execute this workflow in order:
    - If an external weather/routing tool fails after retries, do NOT guess—escalate to `request_dispatch_approval`.
 """
 
+_CHECKPOINTER = MemorySaver()
+
 
 def build_dispatch_agent():
     """Builds a stateful agent for dispatching vehicles."""
@@ -34,65 +39,78 @@ def build_dispatch_agent():
         temperature=0.0,
     )
 
+    # Retry transient network/timeout errors with exponential backoff + jitter.
+    # If retries are exhausted, on_failure="continue" sends the error text to the LLM
+    # so it can apply our fallback escalation rule instead of crashing.
+    retry_middleware = ToolRetryMiddleware(
+        max_retries=2,
+        retry_on=(ConnectionError, TimeoutError),
+        backoff_factor=2.0,
+        initial_delay=0.5,
+        jitter=True,
+        on_failure="continue",
+    )
+
     return create_agent(
         model=llm,
-        tools=[],
+        tools=[fetch_current_weather,
+               calculate_osrm_route,
+               lookup_fleet_sop,
+               request_dispatch_approval
+               ],
         system_prompt=SYSTEM_PROMPT,
         response_format=DisruptionAssessment,
+        checkpointer=_CHECKPOINTER,
     )
 
 
-def _invoke_with_retry(tool, arguments: dict) -> dict:
-    for attempt in range(3):
-        try:
-            return tool.invoke(arguments)
-        except (ConnectionError, TimeoutError):
-            if attempt == 2:
-                raise
-            time.sleep(0.5 * (2 ** attempt))
-
-
-def evaluate_telemetry_event(event: TelemetryEvent) -> dict:
-    """Runs the full agent loop and returns both the structured assessment and raw message trace."""
-    lookup = "weather"
-    try:
-        weather = _invoke_with_retry(fetch_current_weather, {
-            "latitude": event.latitude,
-            "longitude": event.longitude,
-        })
-        lookup = "route"
-        route = _invoke_with_retry(calculate_osrm_route, {
-            "origin_lat": event.latitude,
-            "origin_lon": event.longitude,
-            "dest_lat": event.destination_coords[0],
-            "dest_lon": event.destination_coords[1],
-        })
-    except (ConnectionError, TimeoutError, ToolException):
-        return {
-            "assessment": DisruptionAssessment(
-                vehicle_id=event.vehicle_id,
-                risk_level=RiskLevel.HIGH,
-                recommended_action=RecommendedAction.IMMEDIATE_STOP,
-                requires_human_approval=True,
-                reasoning=f"The {lookup} lookup failed, creating a telemetry blind spot; human review is required.",
-                estimated_delay_minutes=None,
-            ),
-            "messages": [],
-        }
+def evaluate_telemetry_event(event: TelemetryEvent, thread_id: str) -> dict:
+    """Starts an agent evaluation under a specific thread_id.
+    Returns either:
+    - {"status": "interrupted", "interrupt_payload": ..., "thread_id": ...} if waiting for human sign-off
+    - {"status": "completed", "assessment": DisruptionAssessment, "messages": ...} if finished autonomously
+    """
+    agent = build_dispatch_agent()
+    config = {"configurable": {"thread_id": thread_id}}
 
     user_message = (
         f"Evaluate active unit {event.vehicle_id}:\n"
         f"- Current Position: ({event.latitude}, {event.longitude})\n"
         f"- Destination: ({event.destination_coords[0]}, {event.destination_coords[1]})\n"
         f"- Current Speed: {event.speed_kmh} km/h\n"
-        f"- Cargo Type: {event.cargo_type}\n"
-        f"- Current Weather: {json.dumps(weather)}\n"
-        f"- Route: {json.dumps(route)}"
+        f"- Cargo Type: {event.cargo_type}"
     )
 
-    agent = build_dispatch_agent()
-    result = agent.invoke({"messages": [{"role": "user", "content": user_message}]})
+    result = agent.invoke({"messages": [{"role": "user", "content": user_message}]}, config=config)
+
+    if "__interrupt__" in result and result["__interrupt__"]:
+        return {
+            "status": "interrupted",
+            "thread_id": thread_id,
+            "interrupt_payload": result["__interrupt__"][0].value,
+        }
+
     return {
+        "status": "completed",
+        "thread_id": thread_id,
+        "assessment": result["structured_response"],
+        "messages": result["messages"],
+    }
+
+
+def resume_dispatch_approval(thread_id: str, approved: bool, dispatcher_note: str = "") -> dict:
+    """Resumes a paused thread after a human dispatcher approves or rejects the action."""
+    agent = build_dispatch_agent()
+    config = {"configurable": {"thread_id": thread_id}}
+
+    result = agent.invoke(
+        Command(resume={"approved": approved, "note": dispatcher_note}),
+        config=config,
+    )
+
+    return {
+        "status": "completed",
+        "thread_id": thread_id,
         "assessment": result["structured_response"],
         "messages": result["messages"],
     }
