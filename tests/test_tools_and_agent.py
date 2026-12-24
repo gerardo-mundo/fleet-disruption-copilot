@@ -93,6 +93,72 @@ def test_evaluate_passes_telemetry_to_agent(event):
     }
 
 
+def test_evaluate_rejects_sensitive_reroute_without_recorded_approval(event):
+    event.cargo_type = "Perishable Pharma"
+    assessment = DisruptionAssessment(
+        vehicle_id=event.vehicle_id,
+        risk_level=RiskLevel.MEDIUM,
+        recommended_action=RecommendedAction.REROUTE_REQUIRED,
+        requires_human_approval=False,
+        reasoning="The route should be changed.",
+        estimated_delay_minutes=30,
+    )
+    agent = MagicMock()
+    agent.invoke.return_value = {"structured_response": assessment, "messages": []}
+
+    with (
+        patch("fleet_copilot.agent.build_dispatch_agent", return_value=agent),
+        pytest.raises(ValueError, match="requires human approval"),
+    ):
+        evaluate_telemetry_event(event, thread_id=thread_id)
+
+
+def test_evaluate_requires_recorded_approval_for_sensitive_reroute(event):
+    event.cargo_type = "Hazmat"
+    assessment = DisruptionAssessment(
+        vehicle_id=event.vehicle_id,
+        risk_level=RiskLevel.MEDIUM,
+        recommended_action=RecommendedAction.REROUTE_REQUIRED,
+        requires_human_approval=True,
+        reasoning="The route should be changed after dispatcher review.",
+        estimated_delay_minutes=30,
+    )
+    approval_result = ToolMessage(
+        content='{"approved": "APPROVED"}',
+        tool_call_id="approval",
+        name="request_dispatch_approval",
+    )
+    agent = MagicMock()
+    agent.invoke.return_value = {
+        "structured_response": assessment,
+        "messages": [approval_result],
+    }
+
+    with patch("fleet_copilot.agent.build_dispatch_agent", return_value=agent):
+        output = evaluate_telemetry_event(event, thread_id=thread_id)
+
+    assert output["assessment"] is assessment
+
+
+def test_evaluate_rejects_approval_flag_without_recorded_approval(event):
+    assessment = DisruptionAssessment(
+        vehicle_id=event.vehicle_id,
+        risk_level=RiskLevel.HIGH,
+        recommended_action=RecommendedAction.REDUCE_SPEED,
+        requires_human_approval=True,
+        reasoning="High risk conditions require dispatcher review.",
+        estimated_delay_minutes=15,
+    )
+    agent = MagicMock()
+    agent.invoke.return_value = {"structured_response": assessment, "messages": []}
+
+    with (
+        patch("fleet_copilot.agent.build_dispatch_agent", return_value=agent),
+        pytest.raises(ValueError, match="completed dispatch approval"),
+    ):
+        evaluate_telemetry_event(event, thread_id=thread_id)
+
+
 def test_dispatch_agent_exposes_workflow_tools(tool_settings):
     with (
         patch("fleet_copilot.agent.ChatGoogleGenerativeAI"),

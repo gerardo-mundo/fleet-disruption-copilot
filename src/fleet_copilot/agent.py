@@ -6,7 +6,7 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
 
 from fleet_copilot.config import get_settings
-from fleet_copilot.schemas import DisruptionAssessment, TelemetryEvent
+from fleet_copilot.schemas import DisruptionAssessment, RecommendedAction, RiskLevel, TelemetryEvent
 from fleet_copilot.tools import calculate_osrm_route, fetch_current_weather, request_dispatch_approval
 from fleet_copilot.retriever import lookup_fleet_sop
 
@@ -23,6 +23,25 @@ For every vehicle telemetry event, execute this workflow in order:
 """
 
 _CHECKPOINTER = MemorySaver()
+
+
+def _validate_approval_postcondition(
+    assessment: DisruptionAssessment,
+    messages: list,
+    required: bool,
+) -> None:
+    if not required:
+        return
+
+    if not assessment.requires_human_approval:
+        raise ValueError("This assessment requires human approval.")
+
+    if not any(
+        getattr(message, "name", None) == "request_dispatch_approval"
+        and getattr(message, "status", None) == "success"
+        for message in messages
+    ):
+        raise ValueError("A completed dispatch approval is required before returning this assessment.")
 
 
 def build_dispatch_agent():
@@ -87,10 +106,22 @@ def evaluate_telemetry_event(event: TelemetryEvent, thread_id: str) -> dict:
             "interrupt_payload": result["__interrupt__"][0].value,
         }
 
+    assessment = result["structured_response"]
+    cargo_type = event.cargo_type.casefold()
+    approval_required = (
+        assessment.risk_level in (RiskLevel.HIGH, RiskLevel.CRITICAL)
+        or assessment.requires_human_approval
+        or (
+            assessment.recommended_action == RecommendedAction.REROUTE_REQUIRED
+            and ("hazmat" in cargo_type or "pharma" in cargo_type)
+        )
+    )
+    _validate_approval_postcondition(assessment, result["messages"], approval_required)
+
     return {
         "status": "completed",
         "thread_id": thread_id,
-        "assessment": result["structured_response"],
+        "assessment": assessment,
         "messages": result["messages"],
     }
 
@@ -105,9 +136,12 @@ def resume_dispatch_approval(thread_id: str, approved: bool, dispatcher_note: st
         config=config,
     )
 
+    assessment = result["structured_response"]
+    _validate_approval_postcondition(assessment, result["messages"], required=True)
+
     return {
         "status": "completed",
         "thread_id": thread_id,
-        "assessment": result["structured_response"],
+        "assessment": assessment,
         "messages": result["messages"],
     }
