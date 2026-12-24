@@ -1,3 +1,4 @@
+import os
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
@@ -6,9 +7,16 @@ import pytest
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.tools import ToolException
+from langgraph.checkpoint.memory import MemorySaver
 from pydantic import Field
 
-from fleet_copilot.agent import build_dispatch_agent, evaluate_telemetry_event, resume_dispatch_approval
+from fleet_copilot.agent import (
+    _create_checkpointer,
+    _get_checkpointer,
+    build_dispatch_agent,
+    evaluate_telemetry_event,
+    resume_dispatch_approval,
+)
 from fleet_copilot.config import get_settings
 from fleet_copilot.schemas import DisruptionAssessment, RecommendedAction, RiskLevel, TelemetryEvent
 from fleet_copilot.tools import calculate_osrm_route, fetch_current_weather
@@ -17,6 +25,9 @@ from fleet_copilot.tools import calculate_osrm_route, fetch_current_weather
 @pytest.fixture
 def tool_settings(monkeypatch):
     monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
+    monkeypatch.setenv("CHECKPOINT_DATABASE_URL", "postgresql://localhost/test")
+    saver = MemorySaver()
+    monkeypatch.setattr("fleet_copilot.agent._get_checkpointer", lambda url: saver)
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()
@@ -290,6 +301,27 @@ def test_dispatch_agent_exposes_workflow_tools(tool_settings):
     }
 
 
+def test_dispatch_checkpointer_requires_database():
+    with pytest.raises(ValueError, match="CHECKPOINT_DATABASE_URL"):
+        _get_checkpointer(None)
+
+
+def test_dispatch_checkpointer_closes_pool_on_setup_failure():
+    pool = MagicMock()
+    _create_checkpointer.cache_clear()
+    try:
+        with (
+            patch("fleet_copilot.agent.ConnectionPool", return_value=pool),
+            patch("fleet_copilot.agent.PostgresSaver") as saver,
+            pytest.raises(RuntimeError, match="setup failed"),
+        ):
+            saver.return_value.setup.side_effect = RuntimeError("setup failed")
+            _get_checkpointer("postgresql://localhost/test")
+        pool.close.assert_called_once()
+    finally:
+        _create_checkpointer.cache_clear()
+
+
 class RecordingChatModel(FakeMessagesListChatModel):
     seen_messages: list[list[BaseMessage]] = Field(default_factory=list)
 
@@ -336,6 +368,55 @@ def test_agent_validates_trace_after_real_interrupt_and_resume(tool_settings, ev
 
     assert result["status"] == "completed"
     assert result["assessment"].requires_human_approval is True
+
+
+@pytest.mark.skipif(
+    not os.environ.get("TEST_CHECKPOINT_DATABASE_URL"),
+    reason="TEST_CHECKPOINT_DATABASE_URL is not configured",
+)
+def test_dispatch_checkpoint_survives_new_database_connection(tool_settings, event, monkeypatch):
+    database_url = os.environ["TEST_CHECKPOINT_DATABASE_URL"]
+    monkeypatch.setenv("CHECKPOINT_DATABASE_URL", database_url)
+    monkeypatch.setattr("fleet_copilot.agent._get_checkpointer", _get_checkpointer)
+    get_settings.cache_clear()
+    _create_checkpointer.cache_clear()
+    model = RecordingChatModel(responses=[
+        tool_call("fetch_current_weather", {"latitude": event.latitude, "longitude": event.longitude}, "weather"),
+        tool_call("calculate_osrm_route", {
+            "origin_lat": event.latitude, "origin_lon": event.longitude,
+            "dest_lat": event.destination_coords[0], "dest_lon": event.destination_coords[1],
+        }, "route"),
+        tool_call("lookup_fleet_sop", {"query": "general freight weather"}, "sop"),
+        tool_call("request_dispatch_approval", {
+            "vehicle_id": event.vehicle_id, "reason": "High risk.", "proposed_action": "IMMEDIATE_STOP",
+            "estimated_delay_minutes": 0,
+        }, "approval"),
+        tool_call("DisruptionAssessment", {
+            "vehicle_id": event.vehicle_id, "risk_level": "HIGH", "recommended_action": "IMMEDIATE_STOP",
+            "requires_human_approval": True, "reasoning": "Dispatcher decision recorded.",
+            "estimated_delay_minutes": 0,
+        }, "assessment"),
+    ])
+    current_thread = str(uuid4())
+    saver = None
+    try:
+        with (
+            patch("fleet_copilot.agent.ChatGoogleGenerativeAI", return_value=model),
+            patch("fleet_copilot.agent.fetch_current_weather.func", new=lambda **kwargs: {"condition_summary": "Storm"}),
+            patch("fleet_copilot.agent.calculate_osrm_route.func", new=lambda **kwargs: {"distance_km": 10}),
+            patch("fleet_copilot.agent.lookup_fleet_sop.func", new=lambda **kwargs: "Stop"),
+        ):
+            saver = _get_checkpointer(database_url)
+            assert evaluate_telemetry_event(event, current_thread)["status"] == "interrupted"
+            saver.conn.close()
+            _create_checkpointer.cache_clear()
+            saver = _get_checkpointer(database_url)
+            assert resume_dispatch_approval(current_thread, approved=True)["status"] == "completed"
+    finally:
+        if saver is not None and not saver.conn.closed:
+            saver.delete_thread(current_thread)
+            saver.conn.close()
+        _create_checkpointer.cache_clear()
 
 
 def test_agent_can_resume_after_exhausted_weather_lookup(tool_settings, event):

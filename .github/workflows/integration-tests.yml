@@ -9,8 +9,22 @@ permissions:
 jobs:
   integration-tests:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     env:
       GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+      CHECKPOINT_DATABASE_URL: postgresql://postgres@localhost:5432/postgres
+      TEST_CHECKPOINT_DATABASE_URL: postgresql://postgres@localhost:5432/postgres
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

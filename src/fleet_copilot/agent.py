@@ -1,10 +1,14 @@
 """Stateful agent and human-in-the-loop workflows."""
+from functools import lru_cache
+from threading import Lock
+
 from langchain.agents import create_agent
 from langchain.agents.middleware import ToolRetryMiddleware
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
-from langgraph.checkpoint.memory import MemorySaver
+from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.types import Command
+from psycopg_pool import ConnectionPool
 
 from fleet_copilot.config import get_settings
 from fleet_copilot.schemas import DisruptionAssessment, RecommendedAction, RiskLevel, TelemetryEvent
@@ -23,7 +27,35 @@ For every vehicle telemetry event, execute this workflow in order:
    - If an external weather/routing tool fails after retries, do NOT guess—escalate to `request_dispatch_approval`.
 """
 
-_CHECKPOINTER = MemorySaver()
+_CHECKPOINTER_LOCK = Lock()
+
+
+@lru_cache(maxsize=1)
+def _create_checkpointer(database_url: str) -> PostgresSaver:
+    pool = ConnectionPool(
+        conninfo=database_url,
+        kwargs={"autocommit": True, "prepare_threshold": 0},
+        min_size=1,
+        open=True,
+    )
+    try:
+        with pool.connection() as conn:
+            conn.execute("SELECT pg_advisory_lock(1737742012)")
+            try:
+                PostgresSaver(conn).setup()
+            finally:
+                conn.execute("SELECT pg_advisory_unlock(1737742012)")
+    except Exception:
+        pool.close()
+        raise
+    return PostgresSaver(pool)
+
+
+def _get_checkpointer(database_url: str | None) -> PostgresSaver:
+    if not database_url:
+        raise ValueError("CHECKPOINT_DATABASE_URL is required for dispatch checkpoints")
+    with _CHECKPOINTER_LOCK:
+        return _create_checkpointer(database_url)
 
 
 def _validate_workflow(result: dict) -> None:
@@ -131,7 +163,7 @@ def build_dispatch_agent():
         system_prompt=SYSTEM_PROMPT,
         middleware=[retry_middleware],
         response_format=DisruptionAssessment,
-        checkpointer=_CHECKPOINTER,
+        checkpointer=_get_checkpointer(settings.checkpoint_database_url),
     )
 
 

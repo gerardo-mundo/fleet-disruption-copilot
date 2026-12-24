@@ -5,6 +5,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
     google_api_key: str
+    checkpoint_database_url: str | None = None
     llm_model: str = "gemini-3.5-flash-lite"
     environment: str = "development"
     osrm_base_url: str = "http://router.project-osrm.org"
