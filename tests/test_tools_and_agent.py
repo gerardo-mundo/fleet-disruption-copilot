@@ -43,7 +43,8 @@ def workflow_messages(names, *, failed=()):
         call_id = str(index)
         messages.extend([
             tool_call(name, {}, call_id),
-            ToolMessage(content="result", tool_call_id=call_id, status="error" if name in failed else "success"),
+            ToolMessage(content="result", tool_call_id=call_id, name=name,
+                        status="error" if name in failed else "success"),
         ])
     messages.append(AIMessage(content="Assessment"))
     return messages
@@ -151,7 +152,7 @@ def test_completion_requires_ordered_trace_and_approval(event, names, failed, ap
     }
     with patch("fleet_copilot.agent.build_dispatch_agent", return_value=agent):
         if valid:
-            assert resume_dispatch_approval(thread_id, approved=True)["status"] == "completed"
+            assert evaluate_telemetry_event(event, thread_id)["status"] == "completed"
         else:
             with pytest.raises(ValueError, match="Incomplete dispatch workflow"):
                 resume_dispatch_approval(thread_id, approved=True)
@@ -211,6 +212,67 @@ def test_final_response_cannot_share_a_batch_with_workflow_tools(event):
     with patch("fleet_copilot.agent.build_dispatch_agent", return_value=agent):
         with pytest.raises(ValueError, match="missing final response"):
             evaluate_telemetry_event(event, thread_id)
+
+
+def test_evaluate_rejects_sensitive_reroute_without_recorded_approval(event):
+    event.cargo_type = "Perishable Pharma"
+    assessment = DisruptionAssessment(
+        vehicle_id=event.vehicle_id,
+        risk_level=RiskLevel.MEDIUM,
+        recommended_action=RecommendedAction.REROUTE_REQUIRED,
+        requires_human_approval=False,
+        reasoning="The route should be changed.",
+        estimated_delay_minutes=30,
+    )
+    agent = MagicMock()
+    agent.invoke.return_value = {"structured_response": assessment, "messages": []}
+
+    with (
+        patch("fleet_copilot.agent.build_dispatch_agent", return_value=agent),
+        pytest.raises(ValueError, match="requires human approval"),
+    ):
+        evaluate_telemetry_event(event, thread_id=thread_id)
+
+
+def test_evaluate_requires_recorded_approval_for_sensitive_reroute(event):
+    event.cargo_type = "Hazmat"
+    assessment = DisruptionAssessment(
+        vehicle_id=event.vehicle_id,
+        risk_level=RiskLevel.MEDIUM,
+        recommended_action=RecommendedAction.REROUTE_REQUIRED,
+        requires_human_approval=True,
+        reasoning="The route should be changed after dispatcher review.",
+        estimated_delay_minutes=30,
+    )
+    agent = MagicMock()
+    agent.invoke.return_value = {
+        "structured_response": assessment,
+        "messages": workflow_messages(WORKFLOW + ["request_dispatch_approval"]),
+    }
+
+    with patch("fleet_copilot.agent.build_dispatch_agent", return_value=agent):
+        output = evaluate_telemetry_event(event, thread_id=thread_id)
+
+    assert output["assessment"] is assessment
+
+
+def test_evaluate_rejects_approval_flag_without_recorded_approval(event):
+    assessment = DisruptionAssessment(
+        vehicle_id=event.vehicle_id,
+        risk_level=RiskLevel.HIGH,
+        recommended_action=RecommendedAction.REDUCE_SPEED,
+        requires_human_approval=True,
+        reasoning="High risk conditions require dispatcher review.",
+        estimated_delay_minutes=15,
+    )
+    agent = MagicMock()
+    agent.invoke.return_value = {"structured_response": assessment, "messages": []}
+
+    with (
+        patch("fleet_copilot.agent.build_dispatch_agent", return_value=agent),
+        pytest.raises(ValueError, match="completed dispatch approval"),
+    ):
+        evaluate_telemetry_event(event, thread_id=thread_id)
 
 
 def test_dispatch_agent_exposes_workflow_tools(tool_settings):
@@ -285,7 +347,7 @@ def test_agent_can_resume_after_exhausted_weather_lookup(tool_settings, event):
         }, "approval"),
         tool_call("DisruptionAssessment", {
             "vehicle_id": event.vehicle_id, "risk_level": "LOW", "recommended_action": "IMMEDIATE_STOP",
-            "requires_human_approval": False, "reasoning": "Dispatcher decision recorded.",
+            "requires_human_approval": True, "reasoning": "Dispatcher decision recorded.",
             "estimated_delay_minutes": 0,
         }, "assessment"),
     ])
