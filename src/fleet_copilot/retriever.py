@@ -20,8 +20,8 @@ def _get_vector_store() -> InMemoryVectorStore:
     settings = get_settings()
     raw_markdown = SOP_PATH.read_text(encoding="utf-8")
     headers_to_split_on = [('#', 'document'), ('##', 'section')]
-    spliter = MarkdownHeaderTextSplitter(headers_to_split_on=headers_to_split_on, strip_headers=False)
-    documents = spliter.split_text(raw_markdown)
+    splitter = MarkdownHeaderTextSplitter(headers_to_split_on=headers_to_split_on, strip_headers=False)
+    documents = splitter.split_text(raw_markdown)
 
     embeddings = GoogleGenerativeAIEmbeddings(
         model="models/gemini-embedding-001",
