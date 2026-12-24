@@ -1,7 +1,12 @@
 from unittest.mock import MagicMock, patch
+from uuid import uuid4
+
 import httpx
 import pytest
+from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_core.tools import ToolException
+from pydantic import Field
 
 from fleet_copilot.agent import build_dispatch_agent, evaluate_telemetry_event
 from fleet_copilot.config import get_settings
@@ -27,6 +32,9 @@ def event():
         cargo_type="General Freight",
         destination_coords=(29.4241, -98.4936),
     )
+
+
+thread_id = f"hazmat-weather-{uuid4()}"
 
 
 def test_osrm_swaps_lat_lon_to_lon_lat(tool_settings):
@@ -58,7 +66,7 @@ def test_weather_tool_raises_connection_error_on_timeout(tool_settings):
             fetch_current_weather.invoke({"latitude": 29.7604, "longitude": -95.3698})
 
 
-def test_evaluate_calls_both_tools_before_agent(event):
+def test_evaluate_passes_telemetry_to_agent(event):
     assessment = DisruptionAssessment(
         vehicle_id=event.vehicle_id,
         risk_level=RiskLevel.LOW,
@@ -69,102 +77,131 @@ def test_evaluate_calls_both_tools_before_agent(event):
     )
     agent = MagicMock()
     agent.invoke.return_value = {"structured_response": assessment, "messages": ["trace"]}
-    with (
-        patch("fleet_copilot.agent.fetch_current_weather") as weather,
-        patch("fleet_copilot.agent.calculate_osrm_route") as route,
-        patch("fleet_copilot.agent.build_dispatch_agent", return_value=agent) as build,
-    ):
-        weather.invoke.return_value = {"wind_speed_kmh": 20}
-        route.invoke.return_value = {"baseline_duration_minutes": 60}
-        output = evaluate_telemetry_event(event)
+    with patch("fleet_copilot.agent.build_dispatch_agent", return_value=agent) as build:
+        output = evaluate_telemetry_event(event, thread_id=thread_id)
 
-    weather.invoke.assert_called_once_with({"latitude": event.latitude, "longitude": event.longitude})
-    route.invoke.assert_called_once_with({
-        "origin_lat": event.latitude,
-        "origin_lon": event.longitude,
-        "dest_lat": event.destination_coords[0],
-        "dest_lon": event.destination_coords[1],
-    })
     build.assert_called_once()
     message = agent.invoke.call_args.args[0]["messages"][0]["content"]
-    assert '"wind_speed_kmh": 20' in message
-    assert '"baseline_duration_minutes": 60' in message
-    assert output == {"assessment": assessment, "messages": ["trace"]}
+    assert event.vehicle_id in message
+    assert event.cargo_type in message
+    assert agent.invoke.call_args.kwargs["config"] == {"configurable": {"thread_id": thread_id}}
+    assert output == {
+        "status": "completed",
+        "thread_id": thread_id,
+        "assessment": assessment,
+        "messages": ["trace"],
+    }
 
 
-def test_dispatch_agent_does_not_expose_lookup_tools(tool_settings):
+def test_dispatch_agent_exposes_workflow_tools(tool_settings):
     with (
         patch("fleet_copilot.agent.ChatGoogleGenerativeAI"),
         patch("fleet_copilot.agent.create_agent") as create,
     ):
         build_dispatch_agent()
 
-    assert create.call_args.kwargs["tools"] == []
+    assert {tool.name for tool in create.call_args.kwargs["tools"]} == {
+        "fetch_current_weather",
+        "calculate_osrm_route",
+        "lookup_fleet_sop",
+        "request_dispatch_approval",
+    }
 
 
-def test_evaluate_retries_transient_failure_before_invoking_agent(event):
+class RecordingChatModel(FakeMessagesListChatModel):
+    seen_messages: list[list[BaseMessage]] = Field(default_factory=list)
+
+    def bind_tools(self, tools, **kwargs):
+        return self
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        self.seen_messages.append(list(messages))
+        return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+
+def tool_call(name, args, call_id):
+    return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": call_id}])
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "arguments"),
+    [
+        ("fetch_current_weather", {"latitude": 29.7604, "longitude": -95.3698}),
+        ("calculate_osrm_route", {
+            "origin_lat": 29.7604, "origin_lon": -95.3698,
+            "dest_lat": 29.4241, "dest_lon": -98.4936,
+        }),
+    ],
+)
+@pytest.mark.parametrize("exhausted", [False, True])
+def test_agent_retries_lookup_and_escalates_when_exhausted(tool_settings, event, tool_name, arguments, exhausted):
+    first_response = tool_call(tool_name, arguments, "lookup")
+    if exhausted:
+        next_response = tool_call("request_dispatch_approval", {
+            "vehicle_id": event.vehicle_id,
+            "reason": "Lookup failed after retries.",
+            "proposed_action": "IMMEDIATE_STOP",
+            "estimated_delay_minutes": 0,
+        }, "approval")
+        lookup = MagicMock(side_effect=ConnectionError("network unavailable"))
+    else:
+        next_response = tool_call("DisruptionAssessment", {
+            "vehicle_id": event.vehicle_id,
+            "risk_level": "LOW",
+            "recommended_action": "CONTINUE_ROUTE",
+            "requires_human_approval": False,
+            "reasoning": "Conditions are normal.",
+            "estimated_delay_minutes": 0,
+        }, "assessment")
+        lookup = MagicMock(side_effect=[TimeoutError("timeout"), {"result": "available"}])
+
+    model = RecordingChatModel(responses=[first_response, next_response])
+    target = f"fleet_copilot.agent.{tool_name}.func"
+
+    def mock_lookup(**kwargs):
+        return lookup(**kwargs)
+
     with (
-        patch("fleet_copilot.agent.fetch_current_weather") as weather,
-        patch("fleet_copilot.agent.calculate_osrm_route") as route,
-        patch("fleet_copilot.agent.time.sleep") as sleep,
-        patch("fleet_copilot.agent.build_dispatch_agent") as build,
+        patch("fleet_copilot.agent.ChatGoogleGenerativeAI", return_value=model),
+        patch(target, new=mock_lookup),
+        patch("langchain.agents.middleware.tool_retry.time.sleep") as sleep,
     ):
-        weather.invoke.side_effect = [TimeoutError("timeout"), {"wind_speed_kmh": 20}]
-        route.invoke.return_value = {"baseline_duration_minutes": 60}
+        output = evaluate_telemetry_event(event, thread_id=str(uuid4()))
 
-        def build_after_lookups():
-            assert weather.invoke.call_count == 2
-            route.invoke.assert_called_once()
-            return MagicMock(invoke=MagicMock(return_value={"structured_response": "assessment", "messages": []}))
+    assert lookup.call_count == (3 if exhausted else 2)
+    assert sleep.call_count == (2 if exhausted else 1)
+    tool_messages = [message for message in model.seen_messages[1] if isinstance(message, ToolMessage)]
+    assert len(tool_messages) == 1
+    if exhausted:
+        assert tool_messages[0].status == "error"
+        assert "network unavailable" in tool_messages[0].content
+        assert output["status"] == "interrupted"
+        assert output["interrupt_payload"]["vehicle_id"] == event.vehicle_id
+    else:
+        assert tool_messages[0].status == "success"
+        assert output["status"] == "completed"
+        assert isinstance(output["assessment"], DisruptionAssessment)
 
-        build.side_effect = build_after_lookups
-        output = evaluate_telemetry_event(event)
 
-    sleep.assert_called_once_with(0.5)
-    assert output["assessment"] == "assessment"
+def test_agent_does_not_retry_non_transient_tool_errors(tool_settings, event):
+    model = RecordingChatModel(responses=[
+        tool_call("fetch_current_weather", {"latitude": event.latitude, "longitude": event.longitude}, "weather"),
+    ])
+    lookup = MagicMock(side_effect=ToolException("bad response"))
 
+    def mock_lookup(**kwargs):
+        return lookup(**kwargs)
 
-@pytest.mark.parametrize("failed_lookup", ["weather", "route"])
-def test_evaluate_escalates_after_network_retries(event, failed_lookup):
     with (
-        patch("fleet_copilot.agent.fetch_current_weather") as weather,
-        patch("fleet_copilot.agent.calculate_osrm_route") as route,
-        patch("fleet_copilot.agent.time.sleep") as sleep,
-        patch("fleet_copilot.agent.build_dispatch_agent") as build,
+        patch("fleet_copilot.agent.ChatGoogleGenerativeAI", return_value=model),
+        patch("fleet_copilot.agent.fetch_current_weather.func", new=mock_lookup),
+        patch("langchain.agents.middleware.tool_retry.time.sleep") as sleep,
+        pytest.raises(ToolException, match="bad response"),
     ):
-        weather.invoke.return_value = {"wind_speed_kmh": 20}
-        route.invoke.return_value = {"baseline_duration_minutes": 60}
-        failed_tool = weather.invoke if failed_lookup == "weather" else route.invoke
-        failed_tool.side_effect = ConnectionError("network unavailable")
-        output = evaluate_telemetry_event(event)
+        evaluate_telemetry_event(event, thread_id=str(uuid4()))
 
-    assert failed_tool.call_count == 3
-    assert sleep.call_count == 2
-    if failed_lookup == "weather":
-        route.invoke.assert_not_called()
-    build.assert_not_called()
-    assessment = output["assessment"]
-    assert assessment.risk_level == RiskLevel.HIGH
-    assert assessment.recommended_action == RecommendedAction.IMMEDIATE_STOP
-    assert assessment.requires_human_approval is True
-    assert failed_lookup in assessment.reasoning
-    assert "blind spot" in assessment.reasoning
-    assert assessment.estimated_delay_minutes is None
-    assert output["messages"] == []
-
-
-def test_evaluate_escalates_on_tool_error_without_retry(event):
-    with (
-        patch("fleet_copilot.agent.fetch_current_weather") as weather,
-        patch("fleet_copilot.agent.build_dispatch_agent") as build,
-    ):
-        weather.invoke.side_effect = ToolException("bad response")
-        output = evaluate_telemetry_event(event)
-
-    weather.invoke.assert_called_once()
-    build.assert_not_called()
-    assert output["assessment"].requires_human_approval is True
-    assert output["assessment"].estimated_delay_minutes is None
+    assert lookup.call_count == 1
+    sleep.assert_not_called()
 
 
 @pytest.mark.integration
@@ -177,7 +214,6 @@ def test_live_agent_route_evaluation():
         cargo_type="General Freight",
         destination_coords=(29.4241, -98.4936),
     )
-
-    output = evaluate_telemetry_event(event)
+    output = evaluate_telemetry_event(event, thread_id=thread_id)
 
     assert isinstance(output["assessment"], DisruptionAssessment)
