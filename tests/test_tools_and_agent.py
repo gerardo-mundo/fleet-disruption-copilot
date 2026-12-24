@@ -4,11 +4,11 @@ from uuid import uuid4
 import httpx
 import pytest
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
-from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.tools import ToolException
 from pydantic import Field
 
-from fleet_copilot.agent import build_dispatch_agent, evaluate_telemetry_event
+from fleet_copilot.agent import build_dispatch_agent, evaluate_telemetry_event, resume_dispatch_approval
 from fleet_copilot.config import get_settings
 from fleet_copilot.schemas import DisruptionAssessment, RecommendedAction, RiskLevel, TelemetryEvent
 from fleet_copilot.tools import calculate_osrm_route, fetch_current_weather
@@ -35,6 +35,21 @@ def event():
 
 
 thread_id = f"hazmat-weather-{uuid4()}"
+
+
+def workflow_messages(names, *, failed=()):
+    messages = [HumanMessage(content="Evaluate telemetry")]
+    for index, name in enumerate(names):
+        call_id = str(index)
+        messages.extend([
+            tool_call(name, {}, call_id),
+            ToolMessage(content="result", tool_call_id=call_id, status="error" if name in failed else "success"),
+        ])
+    messages.append(AIMessage(content="Assessment"))
+    return messages
+
+
+WORKFLOW = ["fetch_current_weather", "calculate_osrm_route", "lookup_fleet_sop"]
 
 
 def test_osrm_swaps_lat_lon_to_lon_lat(tool_settings):
@@ -76,7 +91,8 @@ def test_evaluate_passes_telemetry_to_agent(event):
         estimated_delay_minutes=0,
     )
     agent = MagicMock()
-    agent.invoke.return_value = {"structured_response": assessment, "messages": ["trace"]}
+    messages = workflow_messages(WORKFLOW)
+    agent.invoke.return_value = {"structured_response": assessment, "messages": messages}
     with patch("fleet_copilot.agent.build_dispatch_agent", return_value=agent) as build:
         output = evaluate_telemetry_event(event, thread_id=thread_id)
 
@@ -89,8 +105,112 @@ def test_evaluate_passes_telemetry_to_agent(event):
         "status": "completed",
         "thread_id": thread_id,
         "assessment": assessment,
-        "messages": ["trace"],
+        "messages": messages,
     }
+
+
+@pytest.mark.parametrize("names", [
+    [],
+    WORKFLOW[:1],
+    [WORKFLOW[1], WORKFLOW[0], WORKFLOW[2]],
+    WORKFLOW[:2],
+])
+@pytest.mark.parametrize("resume", [False, True])
+def test_incomplete_workflow_is_rejected(event, names, resume):
+    assessment = DisruptionAssessment(
+        vehicle_id=event.vehicle_id, risk_level="LOW", recommended_action="CONTINUE_ROUTE",
+        requires_human_approval=False, reasoning="Normal.", estimated_delay_minutes=0,
+    )
+    agent = MagicMock()
+    agent.invoke.return_value = {"structured_response": assessment, "messages": workflow_messages(names)}
+    with patch("fleet_copilot.agent.build_dispatch_agent", return_value=agent):
+        with pytest.raises(ValueError, match="required tool sequence"):
+            if resume:
+                resume_dispatch_approval(thread_id, approved=True)
+            else:
+                evaluate_telemetry_event(event, thread_id)
+
+
+@pytest.mark.parametrize("names,failed,approval_required,valid", [
+    (WORKFLOW, (), True, False),
+    (WORKFLOW + ["request_dispatch_approval"], (), True, True),
+    (WORKFLOW[:1] + ["request_dispatch_approval"], (WORKFLOW[0],), False, True),
+    (WORKFLOW[:1], (WORKFLOW[0],), False, False),
+    (WORKFLOW[:2] + ["request_dispatch_approval"], (WORKFLOW[1],), False, True),
+    (["request_dispatch_approval"] + WORKFLOW, (), True, False),
+])
+def test_completion_requires_ordered_trace_and_approval(event, names, failed, approval_required, valid):
+    assessment = DisruptionAssessment(
+        vehicle_id=event.vehicle_id, risk_level="LOW", recommended_action="CONTINUE_ROUTE",
+        requires_human_approval=approval_required, reasoning="Assessment.", estimated_delay_minutes=0,
+    )
+    agent = MagicMock()
+    agent.invoke.return_value = {
+        "structured_response": assessment,
+        "messages": workflow_messages(names, failed=failed),
+    }
+    with patch("fleet_copilot.agent.build_dispatch_agent", return_value=agent):
+        if valid:
+            assert resume_dispatch_approval(thread_id, approved=True)["status"] == "completed"
+        else:
+            with pytest.raises(ValueError, match="Incomplete dispatch workflow"):
+                resume_dispatch_approval(thread_id, approved=True)
+
+
+def test_previous_event_trace_cannot_satisfy_current_event(event):
+    assessment = DisruptionAssessment(
+        vehicle_id=event.vehicle_id, risk_level="LOW", recommended_action="CONTINUE_ROUTE",
+        requires_human_approval=False, reasoning="Normal.", estimated_delay_minutes=0,
+    )
+    agent = MagicMock()
+    agent.invoke.return_value = {
+        "structured_response": assessment,
+        "messages": workflow_messages(WORKFLOW) + workflow_messages([]),
+    }
+    with patch("fleet_copilot.agent.build_dispatch_agent", return_value=agent):
+        with pytest.raises(ValueError, match="required tool sequence"):
+            evaluate_telemetry_event(event, thread_id)
+
+
+@pytest.mark.parametrize("names", [
+    ["fetch_current_weather", "calculate_osrm_route"],
+    ["fetch_current_weather", "fetch_current_weather"],
+    ["fetch_current_weather", "request_dispatch_approval"],
+])
+def test_parallel_calls_cannot_satisfy_sequential_steps(event, names):
+    assessment = DisruptionAssessment(
+        vehicle_id=event.vehicle_id, risk_level="LOW", recommended_action="CONTINUE_ROUTE",
+        requires_human_approval=False, reasoning="Normal.", estimated_delay_minutes=0,
+    )
+    calls = [{"name": name, "args": {}, "id": str(i)} for i, name in enumerate(names)]
+    messages = [
+        HumanMessage(content="Evaluate telemetry"),
+        AIMessage(content="", tool_calls=calls),
+        *[ToolMessage(content="result", tool_call_id=call["id"]) for call in calls],
+        *workflow_messages(["lookup_fleet_sop"])[1:],
+    ]
+    agent = MagicMock()
+    agent.invoke.return_value = {"structured_response": assessment, "messages": messages}
+    with patch("fleet_copilot.agent.build_dispatch_agent", return_value=agent):
+        with pytest.raises(ValueError, match="required tool sequence"):
+            evaluate_telemetry_event(event, thread_id)
+
+
+def test_final_response_cannot_share_a_batch_with_workflow_tools(event):
+    assessment = DisruptionAssessment(
+        vehicle_id=event.vehicle_id, risk_level="LOW", recommended_action="CONTINUE_ROUTE",
+        requires_human_approval=False, reasoning="Normal.", estimated_delay_minutes=0,
+    )
+    messages = workflow_messages(WORKFLOW)[:-1]
+    messages.append(AIMessage(content="", tool_calls=[
+        {"name": "DisruptionAssessment", "args": {}, "id": "assessment"},
+        {"name": "fetch_current_weather", "args": {}, "id": "weather-again"},
+    ]))
+    agent = MagicMock()
+    agent.invoke.return_value = {"structured_response": assessment, "messages": messages}
+    with patch("fleet_copilot.agent.build_dispatch_agent", return_value=agent):
+        with pytest.raises(ValueError, match="missing final response"):
+            evaluate_telemetry_event(event, thread_id)
 
 
 def test_dispatch_agent_exposes_workflow_tools(tool_settings):
@@ -121,6 +241,66 @@ class RecordingChatModel(FakeMessagesListChatModel):
 
 def tool_call(name, args, call_id):
     return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": call_id}])
+
+
+@pytest.mark.parametrize("approved", [True, False])
+def test_agent_validates_trace_after_real_interrupt_and_resume(tool_settings, event, approved):
+    model = RecordingChatModel(responses=[
+        tool_call("fetch_current_weather", {"latitude": event.latitude, "longitude": event.longitude}, "weather"),
+        tool_call("calculate_osrm_route", {
+            "origin_lat": event.latitude, "origin_lon": event.longitude,
+            "dest_lat": event.destination_coords[0], "dest_lon": event.destination_coords[1],
+        }, "route"),
+        tool_call("lookup_fleet_sop", {"query": "general freight weather"}, "sop"),
+        tool_call("request_dispatch_approval", {
+            "vehicle_id": event.vehicle_id, "reason": "High risk.", "proposed_action": "IMMEDIATE_STOP",
+            "estimated_delay_minutes": 0,
+        }, "approval"),
+        tool_call("DisruptionAssessment", {
+            "vehicle_id": event.vehicle_id, "risk_level": "HIGH", "recommended_action": "IMMEDIATE_STOP",
+            "requires_human_approval": True, "reasoning": "Dispatcher decision recorded.",
+            "estimated_delay_minutes": 0,
+        }, "assessment"),
+    ])
+    current_thread = str(uuid4())
+    with (
+        patch("fleet_copilot.agent.ChatGoogleGenerativeAI", return_value=model),
+        patch("fleet_copilot.agent.fetch_current_weather.func", new=lambda **kwargs: {"condition_summary": "Storm"}),
+        patch("fleet_copilot.agent.calculate_osrm_route.func", new=lambda **kwargs: {"distance_km": 10}),
+        patch("fleet_copilot.agent.lookup_fleet_sop.func", new=lambda **kwargs: "Stop"),
+    ):
+        assert evaluate_telemetry_event(event, current_thread)["status"] == "interrupted"
+        result = resume_dispatch_approval(current_thread, approved=approved, dispatcher_note="Decision")
+
+    assert result["status"] == "completed"
+    assert result["assessment"].requires_human_approval is True
+
+
+def test_agent_can_resume_after_exhausted_weather_lookup(tool_settings, event):
+    model = RecordingChatModel(responses=[
+        tool_call("fetch_current_weather", {"latitude": event.latitude, "longitude": event.longitude}, "weather"),
+        tool_call("request_dispatch_approval", {
+            "vehicle_id": event.vehicle_id, "reason": "Weather unavailable.", "proposed_action": "IMMEDIATE_STOP",
+            "estimated_delay_minutes": 0,
+        }, "approval"),
+        tool_call("DisruptionAssessment", {
+            "vehicle_id": event.vehicle_id, "risk_level": "LOW", "recommended_action": "IMMEDIATE_STOP",
+            "requires_human_approval": False, "reasoning": "Dispatcher decision recorded.",
+            "estimated_delay_minutes": 0,
+        }, "assessment"),
+    ])
+
+    def failed_weather(**kwargs):
+        raise ConnectionError("network unavailable")
+
+    current_thread = str(uuid4())
+    with (
+        patch("fleet_copilot.agent.ChatGoogleGenerativeAI", return_value=model),
+        patch("fleet_copilot.agent.fetch_current_weather.func", new=failed_weather),
+        patch("langchain.agents.middleware.tool_retry.time.sleep"),
+    ):
+        assert evaluate_telemetry_event(event, current_thread)["status"] == "interrupted"
+        assert resume_dispatch_approval(current_thread, approved=False)["status"] == "completed"
 
 
 @pytest.mark.parametrize(
@@ -155,7 +335,21 @@ def test_agent_retries_lookup_and_escalates_when_exhausted(tool_settings, event,
         }, "assessment")
         lookup = MagicMock(side_effect=[TimeoutError("timeout"), {"result": "available"}])
 
-    model = RecordingChatModel(responses=[first_response, next_response])
+    weather_args = {"latitude": event.latitude, "longitude": event.longitude}
+    route_args = {
+        "origin_lat": event.latitude, "origin_lon": event.longitude,
+        "dest_lat": event.destination_coords[0], "dest_lon": event.destination_coords[1],
+    }
+    responses = []
+    if tool_name == "calculate_osrm_route":
+        responses.append(tool_call("fetch_current_weather", weather_args, "weather"))
+    responses.append(first_response)
+    if not exhausted:
+        if tool_name == "fetch_current_weather":
+            responses.append(tool_call("calculate_osrm_route", route_args, "route"))
+        responses.append(tool_call("lookup_fleet_sop", {"query": "general freight weather"}, "sop"))
+    responses.append(next_response)
+    model = RecordingChatModel(responses=responses)
     target = f"fleet_copilot.agent.{tool_name}.func"
 
     def mock_lookup(**kwargs):
@@ -163,6 +357,9 @@ def test_agent_retries_lookup_and_escalates_when_exhausted(tool_settings, event,
 
     with (
         patch("fleet_copilot.agent.ChatGoogleGenerativeAI", return_value=model),
+        patch("fleet_copilot.agent.fetch_current_weather.func", new=lambda **kwargs: {"condition_summary": "Clear"}),
+        patch("fleet_copilot.agent.calculate_osrm_route.func", new=lambda **kwargs: {"distance_km": 10}),
+        patch("fleet_copilot.agent.lookup_fleet_sop.func", new=lambda **kwargs: "General freight SOP"),
         patch(target, new=mock_lookup),
         patch("langchain.agents.middleware.tool_retry.time.sleep") as sleep,
     ):
@@ -170,7 +367,10 @@ def test_agent_retries_lookup_and_escalates_when_exhausted(tool_settings, event,
 
     assert lookup.call_count == (3 if exhausted else 2)
     assert sleep.call_count == (2 if exhausted else 1)
-    tool_messages = [message for message in model.seen_messages[1] if isinstance(message, ToolMessage)]
+    tool_messages = [
+        message for message in model.seen_messages[-1]
+        if isinstance(message, ToolMessage) and message.tool_call_id == "lookup"
+    ]
     assert len(tool_messages) == 1
     if exhausted:
         assert tool_messages[0].status == "error"

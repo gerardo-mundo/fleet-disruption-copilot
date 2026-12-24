@@ -1,6 +1,7 @@
 """Stateful agent and human-in-the-loop workflows."""
 from langchain.agents import create_agent
 from langchain.agents.middleware import ToolRetryMiddleware
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
@@ -23,6 +24,60 @@ For every vehicle telemetry event, execute this workflow in order:
 """
 
 _CHECKPOINTER = MemorySaver()
+
+
+def _validate_workflow(result: dict) -> None:
+    """Reject assessments unsupported by this event's completed tool trace."""
+    messages = result["messages"]
+    start = next(
+        (i for i in range(len(messages) - 1, -1, -1) if isinstance(messages[i], HumanMessage)),
+        None,
+    )
+    if start is None:
+        raise ValueError("Incomplete dispatch workflow: missing telemetry message")
+
+    required = ("fetch_current_weather", "calculate_osrm_route", "lookup_fleet_sop")
+    step = 0
+    failed_lookup = False
+    failed_required_lookup = False
+    approval_recorded = False
+    pending = {}
+    final_state = None
+    final_has_tool_calls = False
+
+    for message in messages[start + 1:]:
+        if isinstance(message, AIMessage):
+            final_state = (step, failed_lookup, approval_recorded, failed_required_lookup)
+            final_has_tool_calls = any(
+                call["name"] in (*required, "request_dispatch_approval")
+                for call in message.tool_calls
+            )
+            pending = {
+                call["id"]: (
+                    call["name"],
+                    step < len(required) and call["name"] == required[step],
+                    step == len(required) or failed_required_lookup,
+                )
+                for call in message.tool_calls
+            }
+        elif isinstance(message, ToolMessage) and message.tool_call_id in pending:
+            name, expected, approval_allowed = pending.pop(message.tool_call_id)
+            if expected and step < len(required) and name == required[step] and message.status == "success":
+                step += 1
+            elif name in required[:2] and message.status == "error":
+                failed_lookup = True
+                failed_required_lookup |= expected
+                approval_recorded = False
+            elif name == "request_dispatch_approval" and approval_allowed and message.status == "success":
+                approval_recorded = True
+
+    if final_state is None or final_has_tool_calls:
+        raise ValueError("Incomplete dispatch workflow: missing final response")
+    step, failed_lookup, approval_recorded, failed_required_lookup = final_state
+    if step != len(required) and not (failed_required_lookup and approval_recorded):
+        raise ValueError("Incomplete dispatch workflow: required tool sequence not completed")
+    if (failed_lookup or result["structured_response"].requires_human_approval) and not approval_recorded:
+        raise ValueError("Incomplete dispatch workflow: dispatcher approval not recorded")
 
 
 def build_dispatch_agent():
@@ -87,6 +142,7 @@ def evaluate_telemetry_event(event: TelemetryEvent, thread_id: str) -> dict:
             "interrupt_payload": result["__interrupt__"][0].value,
         }
 
+    _validate_workflow(result)
     return {
         "status": "completed",
         "thread_id": thread_id,
@@ -105,6 +161,14 @@ def resume_dispatch_approval(thread_id: str, approved: bool, dispatcher_note: st
         config=config,
     )
 
+    if "__interrupt__" in result and result["__interrupt__"]:
+        return {
+            "status": "interrupted",
+            "thread_id": thread_id,
+            "interrupt_payload": result["__interrupt__"][0].value,
+        }
+
+    _validate_workflow(result)
     return {
         "status": "completed",
         "thread_id": thread_id,
