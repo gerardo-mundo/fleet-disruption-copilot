@@ -1,16 +1,12 @@
 """Stateful agent and human-in-the-loop workflows."""
-import json
-import time
-
 from langchain.agents import create_agent
 from langchain.agents.middleware import ToolRetryMiddleware
-from langchain_core.tools import ToolException
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
 
 from fleet_copilot.config import get_settings
-from fleet_copilot.schemas import DisruptionAssessment, RecommendedAction, RiskLevel, TelemetryEvent
+from fleet_copilot.schemas import DisruptionAssessment, TelemetryEvent
 from fleet_copilot.tools import calculate_osrm_route, fetch_current_weather, request_dispatch_approval
 from fleet_copilot.retriever import lookup_fleet_sop
 
@@ -59,6 +55,7 @@ def build_dispatch_agent():
                request_dispatch_approval
                ],
         system_prompt=SYSTEM_PROMPT,
+        middleware=[retry_middleware],
         response_format=DisruptionAssessment,
         checkpointer=_CHECKPOINTER,
     )
