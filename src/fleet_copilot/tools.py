@@ -2,6 +2,7 @@
 import httpx
 from langchain_core.tools import ToolException, tool
 from pydantic import BaseModel, Field
+from langgraph.types import interrupt
 
 from fleet_copilot.config import get_settings
 
@@ -17,6 +18,13 @@ class RouteEstimateInput(BaseModel):
     origin_lon: float = Field(..., ge=-180, le=180, description="Vehicle current longitude.")
     dest_lat: float = Field(..., ge=-90, le=90, description="Destination latitude.")
     dest_lon: float = Field(..., ge=-180, le=180, description="Destination longitude.")
+
+
+class RerouteApprovalInput(BaseModel):
+    vehicle_id: str = Field(..., description="Fleet unit ID, e.g., TRK-402.")
+    reason: str = Field(..., description="Concise policy-backed reason for requesting reroute or stop.")
+    proposed_action: str = Field(..., description="Action requiring approval, e.g., REROUTE_REQUIRED or IMMEDIATE_STOP.")
+    estimated_delay_minutes: int = Field(..., ge=0)
 
 
 # 2. WMO Weather Code Mapper (Translates raw numeric codes into semantic text for the LLM)
@@ -116,4 +124,32 @@ def calculate_osrm_route(
     return {
         "distance_km": distance_km,
         "baseline_duration_minutes": duration_minutes,
+    }
+
+
+@tool("request_dispatch_approval", args_schema=RerouteApprovalInput)
+def request_dispatch_approval(
+        vehicle_id: str,
+        reason: str,
+        proposed_action: str,
+        estimated_delay_minutes: int,
+) -> dict:
+    """Pause execution and request human dispatcher approval before rerouting or stopping a vehicle.
+
+        Call this tool ONLY when SOP rules require human sign-off (e.g., HIGH/CRITICAL risk, Hazmat storm stop,
+        or Pharma reroute). Do NOT call this for routine LOW/MODERATE general freight trips.
+    """
+
+    # EXECUTION FREEZES HERE
+    human_decision = interrupt({
+        "vehicle_id": vehicle_id,
+        "proposed_action": proposed_action,
+        "reason": reason,
+        "estimated_delay_minutes": estimated_delay_minutes,
+        "question": f"Approve: {proposed_action} for unit: {vehicle_id}"
+    })
+
+    return {
+        "human_decision": human_decision,
+        "approved": "APPROVED" if human_decision.get("approved") else "REJECTED",
     }
